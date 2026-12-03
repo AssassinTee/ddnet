@@ -498,7 +498,7 @@ bool CConsole::LineIsValid(const char *pStr)
 	return true;
 }
 
-void CConsole::ExecuteLineStroked(bool Stroke, const char *pStr, int ClientId, bool InterpretSemicolons)
+IConsole::EConExecResult CConsole::ExecuteLineStroked(bool Stroke, const char *pStr, int ClientId, bool InterpretSemicolons)
 {
 	const char *pWithoutPrefix = str_startswith(pStr, "mc;");
 	if(pWithoutPrefix)
@@ -506,13 +506,14 @@ void CConsole::ExecuteLineStroked(bool Stroke, const char *pStr, int ClientId, b
 		InterpretSemicolons = true;
 		pStr = pWithoutPrefix;
 	}
+	IConsole::EConExecResult ExecResult = IConsole::EConExecResult::NOT_EXECUTED;
 	while(pStr && *pStr)
 	{
 		CResult Result(ClientId);
 		CParsedCommand ParsedCommand(pStr, InterpretSemicolons);
 
 		if(ParseStart(&Result, ParsedCommand.m_pStart, ParsedCommand.Length()) != 0)
-			return;
+			return ExecResult == IConsole::EConExecResult::EXECUTED ? IConsole::EConExecResult::PARTIALLY_EXECUTED : ExecResult;
 
 		if(!*Result.m_pCommand)
 		{
@@ -521,7 +522,7 @@ void CConsole::ExecuteLineStroked(bool Stroke, const char *pStr, int ClientId, b
 				pStr = ParsedCommand.m_pNextPart;
 				continue;
 			}
-			return;
+			return ExecResult == IConsole::EConExecResult::EXECUTED ? IConsole::EConExecResult::PARTIALLY_EXECUTED : ExecResult;
 		}
 
 		CCommand *pCommand;
@@ -547,9 +548,12 @@ void CConsole::ExecuteLineStroked(bool Stroke, const char *pStr, int ClientId, b
 			continue;
 		}
 		if(!ExecuteCommand(Stroke, pCommand, &Result))
-			return;
+			return ExecResult == IConsole::EConExecResult::EXECUTED ? IConsole::EConExecResult::PARTIALLY_EXECUTED : ExecResult;
+
+		ExecResult = IConsole::EConExecResult::EXECUTED;
 		pStr = ParsedCommand.m_pNextPart;
 	}
+	return ExecResult;
 }
 
 bool CConsole::IsExecutionAllowed(CCommand *pCommand, CResult *pResult)
@@ -729,21 +733,25 @@ CConsole::CCommand *CConsole::FindCommand(const char *pName, int FlagMask)
 	return nullptr;
 }
 
-void CConsole::ExecuteLine(const char *pStr, int ClientId, bool InterpretSemicolons)
+IConsole::EConExecResult CConsole::ExecuteLine(const char *pStr, int ClientId, bool InterpretSemicolons)
 {
-	ExecuteLineStroked(true, pStr, ClientId, InterpretSemicolons); // press it
-	ExecuteLineStroked(false, pStr, ClientId, InterpretSemicolons); // then release it
+	auto ExecutedStroked = ExecuteLineStroked(true, pStr, ClientId, InterpretSemicolons); // press it
+	auto ExecutedNotStroked = ExecuteLineStroked(false, pStr, ClientId, InterpretSemicolons); // then release it
+
+	// if a command does nothing without stroke, it still counts as executed
+	return std::min(ExecutedNotStroked, ExecutedStroked);
 }
 
-void CConsole::ExecuteLineFlag(const char *pStr, int FlagMask, int ClientId, bool InterpretSemicolons)
+IConsole::EConExecResult CConsole::ExecuteLineFlag(const char *pStr, int FlagMask, int ClientId, bool InterpretSemicolons)
 {
 	int Temp = m_FlagMask;
 	m_FlagMask = FlagMask;
-	ExecuteLine(pStr, ClientId, InterpretSemicolons);
+	auto Success = ExecuteLine(pStr, ClientId, InterpretSemicolons);
 	m_FlagMask = Temp;
+	return Success;
 }
 
-bool CConsole::ExecuteFile(const char *pFilename, int ClientId, bool LogFailure, int StorageType)
+IConsole::EConExecResult CConsole::ExecuteFile(const char *pFilename, int ClientId, bool LogFailure, int StorageType)
 {
 	int Count = 0;
 	// make sure that this isn't being executed already and that recursion limit isn't met
@@ -752,12 +760,12 @@ bool CConsole::ExecuteFile(const char *pFilename, int ClientId, bool LogFailure,
 		Count++;
 
 		if(str_comp(pFilename, pCur->m_pFilename) == 0 || Count > FILE_RECURSION_LIMIT)
-			return false;
+			return IConsole::EConExecResult::NOT_EXECUTED;
 	}
 	if(!m_pStorage)
 	{
 		log_error("console", "Storage is not initialized");
-		return false;
+		return IConsole::EConExecResult::NOT_EXECUTED;
 	}
 
 	// push this one to the stack
@@ -769,17 +777,19 @@ bool CConsole::ExecuteFile(const char *pFilename, int ClientId, bool LogFailure,
 
 	// exec the file
 	CLineReader LineReader;
-	bool Success = false;
+	IConsole::EConExecResult ExecResult = IConsole::EConExecResult::NOT_EXECUTED;
+
 	if(LineReader.OpenFile(m_pStorage->OpenFile(pFilename, IOFLAG_READ, StorageType)))
 	{
 		log_info("console", "executing '%s'", pFilename);
 
+		// an empty file can be successfully executed
+		ExecResult = IConsole::EConExecResult::EXECUTED;
 		while(const char *pLine = LineReader.Get())
 		{
-			ExecuteLine(pLine, ClientId);
+			auto LineExecuted = ExecuteLine(pLine, ClientId);
+			ExecResult = std::min(LineExecuted, ExecResult);
 		}
-
-		Success = true;
 	}
 	else if(LogFailure)
 	{
@@ -787,7 +797,7 @@ bool CConsole::ExecuteFile(const char *pFilename, int ClientId, bool LogFailure,
 	}
 
 	m_pFirstExec = pPrev;
-	return Success;
+	return ExecResult;
 }
 
 void CConsole::Con_Echo(IResult *pResult, void *pUserData)
